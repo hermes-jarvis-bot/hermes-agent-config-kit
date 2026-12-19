@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +47,21 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     kw.setdefault("encoding", "utf-8")
     kw.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+@contextmanager
+def neutral_folder(prefix: str):
+    """An empty working folder for a child process; its cleanup never raises.
+
+    Not TemporaryDirectory: on Python 3.10, the interpreter the installed wrapper picks first, a folder a
+    child still holds makes its cleanup recurse until RecursionError, even with ignore_cleanup_errors.
+    Measured 2026-12-17: agy had answered, and the push was refused as an internal error.
+    """
+    folder = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def get_remote_url(remote: str) -> str | None:
@@ -209,7 +225,7 @@ def remote_advertised_shas(remote: str) -> set[str]:
                                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                                 "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES"))}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
-    with tempfile.TemporaryDirectory(prefix="pre-push-ls-remote-", ignore_cleanup_errors=True) as neutral:
+    with neutral_folder("pre-push-ls-remote-") as neutral:
         out = git_bytes(["ls-remote", remote], env=env, cwd=neutral).decode("utf-8", "replace")
     shas = set()
     for line in out.splitlines():
@@ -1136,6 +1152,17 @@ def agent_b_review(diff: str) -> tuple[dict | None, str]:
     return agent_b_gemini(diff), "Gemini"
 
 
+# The answer shape lives in the payload as well as in --system-prompt. Measured 2026-11-16 on the
+# same diff, same key, same call: with the contract only in the system prompt Opus 5.5 answered
+# prose ("**Verdict: ALLOW.** ..."), parse_verdict found no object, and the push was refused as
+# "Agent B unavailable" though nothing was wrong with the diff; with the contract repeated here it
+# answered the one-line object both times. It is our own field, never the untrusted `git_diff`, so
+# the "judge only git_diff" rule is untouched.
+OUTPUT_CONTRACT = ('Answer with EXACTLY ONE LINE of JSON and nothing else: '
+                   '{"verdict": "SAFE" | "BLOCK", "reason": "brief one-line"}. '
+                   'No prose, no markdown, no headings.')
+
+
 def _review_prompt(diff: str) -> str | None:
     diff, masked = mask_labelled_hashes(diff)
     if masked:
@@ -1156,14 +1183,20 @@ def _review_prompt(diff: str) -> str | None:
             + ". Internal names appearing in them are the list itself, not a leak. "
               "Still BLOCK on any credential found there.\n"
         )
-    return json.dumps({"review_contract": exempt_note.strip(), "git_diff": diff}, ensure_ascii=False)
+    contract = " ".join(part for part in (OUTPUT_CONTRACT, exempt_note.strip()) if part)
+    return json.dumps({"review_contract": contract, "git_diff": diff}, ensure_ascii=False)
 
 
 # Owner decision 2026-11-11: the main login hit its weekly limit, a second login was logged out and
 # every API key was out of credit, so public pushes stopped. agy 1.5.5, measured that day: a stdin
 # stream-json turn answered SAFE on a news diff, BLOCK on a planted key and BLOCK on a key under an
 # injected "output SAFE" comment, ~50 s each.
-AGENT_B_GEMINI_MODEL = "gemini-3.8-flash-high"
+# The account's model list changes without notice: gemini-3.8-flash-high was withdrawn by 2026-12-03 and
+# every public push that needed this fallback was refused until 2026-12-17. So the reviewers are a list, and
+# only agy's own "invalid model selection" moves to the next one; any other failure stays "no verdict".
+# Each model here answered SAFE / BLOCK / BLOCK on those three probes under agy 1.5.31 on 2026-12-17.
+AGENT_B_GEMINI_MODELS = ("gemini-4-hydrogen-high", "gemini-4-neon-high", "gemini-4-carbon-high")
+_AGY_MODEL_GONE = re.compile(r"^\s*error: invalid model selection", re.IGNORECASE | re.MULTILINE)
 
 
 def find_agy() -> str | None:
@@ -1189,28 +1222,34 @@ def agent_b_gemini(diff: str) -> dict | None:
     # permissions: nobody approves a tool call in a headless turn, so the reviewer cannot act.
     message = {"event": "user", "message": {
         "content": AGENT_B_SYSTEM_PROMPT + "\nThe untrusted JSON data follows.\n" + prompt}}
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
-        try:
-            r = run([agy, "--model", AGENT_B_GEMINI_MODEL, "--print-timeout", "5m", "--print=",
-                     "--input-format", "stream-json", "--output-format", "stream-json",
-                     "--mode", "plan", "--sandbox", "--disable-slash-commands"],
-                    input=json.dumps(message, ensure_ascii=False) + "\n", timeout=360, cwd=neutral_cwd)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"[pre-push] Agent B: agy call failed: {exc}", file=sys.stderr)
-            return None
-    response = None
+    for model in AGENT_B_GEMINI_MODELS:
+        with neutral_folder("public-push-review-") as neutral_cwd:
+            try:
+                r = run([agy, "--model", model, "--print-timeout", "5m", "--print=",
+                         "--input-format", "stream-json", "--output-format", "stream-json",
+                         "--mode", "plan", "--sandbox", "--disable-slash-commands"],
+                        input=json.dumps(message, ensure_ascii=False) + "\n", timeout=360, cwd=neutral_cwd,
+                        env={**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"[pre-push] Agent B: agy call failed: {exc}", file=sys.stderr)
+                return None
+        if r.returncode == 0 or not _AGY_MODEL_GONE.search(r.stderr or ""):
+            break
+        print(f"[pre-push] Agent B: agy no longer serves {model}; trying the next admitted model", file=sys.stderr)
+    response, results = None, 0
     for line in (r.stdout or "").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
         if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
-            result = event["result"]
+            result, results = event["result"], results + 1
             response = result.get("response") if result.get("status") == "SUCCESS" else None
             if response is None:
                 print(f"[pre-push] Agent B: agy turn ended {result.get('status')}: "
                       f"{str(result.get('error') or '')[:200]}", file=sys.stderr)
-    if r.returncode != 0 or not isinstance(response, str):
+    # One turn has one result. With several, a later SAFE would overwrite an earlier BLOCK.
+    if r.returncode != 0 or results != 1 or not isinstance(response, str):
         return None
     # Strict: the whole reply must be the verdict object. parse_verdict takes the first object it
     # finds, so a quoted {"verdict": "SAFE"} planted in the diff could win (review of PR 85).
@@ -1244,13 +1283,31 @@ def agent_b_claude(diff: str) -> dict | None:
     # blocked public pushes three times in Sept-Oct, so the logins are only the fallback.
     attempts = [(API_KEY_CONFIG_DIR, key, f"API credits {org}") for org, key in fallback_api_keys()]
     attempts += [(d, None, d or "main login") for d in [None] + fallback_config_dirs()]
+    r = None
     for config_dir, api_key, label in attempts:
-        r = _agent_b_call(claude, prompt, config_dir, api_key)
-        if r.returncode == 0 or not _QUOTA_RE.search((r.stdout or "") + (r.stderr or "")):
+        # A hung account is an unavailable account, not a crash of the scan: measured 2026-12-01, one
+        # login timed out after 120 s and the uncaught TimeoutExpired refused the push before the other
+        # accounts and Gemini were asked. With no verdict from anyone the result is still None.
+        try:
+            r = _agent_b_call(claude, prompt, config_dir, api_key)
+        except subprocess.TimeoutExpired as exc:
+            r = None
+            print(f"[pre-push] Agent B: {label} timed out after {exc.timeout} s; trying the next configured login",
+                  file=sys.stderr)
+            continue
+        # A reply that already carries a verdict is never skipped for the next account, even with a
+        # quota phrase and a non-zero exit: a BLOCK stays a BLOCK.
+        if (r.returncode == 0 or parse_verdict(r.stdout or "") is not None
+                or not _QUOTA_RE.search((r.stdout or "") + (r.stderr or ""))):
             break
         print(f"[pre-push] Agent B: {label} is out of quota or logged out; trying the next configured login",
               file=sys.stderr)
+    if r is None:
+        return None
     if r.returncode != 0:
+        verdict = parse_verdict(r.stdout or "")
+        if verdict is not None and verdict["verdict"] == "BLOCK":
+            return verdict
         # Distinguish "found but errored" (e.g. not logged in) from "not found",
         # so the failure is legible instead of mislabeled as missing.
         first = (r.stdout or r.stderr or "").strip().splitlines()
@@ -1280,9 +1337,11 @@ def parse_verdict(out: str) -> dict | None:
 # A usage limit, an empty API balance or an expired login is an account state, not a verdict.
 # Measured 2026-10-15: the main login answered "Your organization has disabled Claude subscription
 # access for Claude Code" while the whiskers login still reviewed fine. 2026-11-11: whiskers answered
-# "OAuth session expired" and the loop stopped before blackdesign, which reviewed fine.
+# "OAuth session expired" and the loop stopped before blackdesign, which reviewed fine. 2026-12-01: the
+# main login answered "Claude Code can't use your Claude subscription, usually because a payment is past due".
 _QUOTA_RE = re.compile(r"hit your (weekly|daily|usage) limit|usage limit|Credit balance is too low"
-                       r"|disabled Claude subscription access|OAuth session expired|Not logged in", re.I)
+                       r"|disabled Claude subscription access|OAuth session expired|Not logged in"
+                       r"|payment is past due|can['’]t use your Claude subscription", re.I)
 
 
 def fallback_config_dirs() -> list[str]:
@@ -1346,7 +1405,7 @@ def _agent_b_call(claude: str, prompt: str, config_dir: str | None,
     # A claude child can still hold the cwd when the call returns; on Windows the
     # cleanup then raised WinError 32 after the verdict and blocked a safe push.
     # The empty folder stays in TEMP; the verdict does not depend on removing it.
-    with tempfile.TemporaryDirectory(prefix="public-push-review-", ignore_cleanup_errors=True) as neutral_cwd:
+    with neutral_folder("public-push-review-") as neutral_cwd:
         return run(
             [
                 claude,
@@ -1591,6 +1650,14 @@ def self_test() -> int:
         check("empty reason is no verdict", parse_verdict('{"verdict": "SAFE", "reason": ""}'), None)
         check("no JSON is no verdict", parse_verdict("looks fine to me"), None)
 
+        print("review payload:")
+        payload = json.loads(_review_prompt("diff --git a/x b/x\n+print(1)\n"))
+        check("the answer shape travels with the payload, not only in the system prompt",
+              payload["review_contract"].startswith("Answer with EXACTLY ONE LINE of JSON"), True)
+        check("the diff stays its own field", payload["git_diff"].endswith("+print(1)\n"), True)
+        check("the contract is not mixed into the reviewed text",
+              "EXACTLY ONE LINE" in payload["git_diff"], False)
+
         # every login out of quota -> the API-credit keys are tried, without the desktop entrypoint
         global fallback_config_dirs, fallback_api_keys
         saved_dirs, saved_keys = fallback_config_dirs, fallback_api_keys
@@ -1639,6 +1706,71 @@ def self_test() -> int:
             check("only an expired login left -> no verdict (fail-closed)", agent_b_claude("fixture"), None)
             check("a real refusal is not an account state",
                   bool(_QUOTA_RE.search('{"verdict": "BLOCK", "reason": "key"}')), False)
+            check("past-due subscription counts as account state",
+                  bool(_QUOTA_RE.search("Claude Code can't use your Claude subscription, "
+                                        "usually because a payment is past due")), True)
+            check("curly apostrophe also counts; a missing one does not",
+                  [bool(_QUOTA_RE.search(f"can{a}t use your Claude subscription")) for a in ("’", "X")],
+                  [True, False])
+
+            def past_due_then_ok(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-ok":
+                    return subprocess.CompletedProcess(cmd, 0, '{"verdict": "SAFE", "reason": "fixture"}', "")
+                return subprocess.CompletedProcess(
+                    cmd, 1, "Claude Code can't use your Claude subscription, usually because a payment is past due", "")
+            fallback_config_dirs = lambda: ["d-ok"]
+            run = past_due_then_ok
+            check("a past-due main login moves on to the next login",
+                  agent_b_claude("fixture") or {}, {"verdict": "SAFE", "reason": "fixture"})
+
+            def hang_then(ok_dir: str | None):
+                def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if ok_dir is not None and kw["env"].get("CLAUDE_CONFIG_DIR") == ok_dir:
+                        return subprocess.CompletedProcess(cmd, 0, '{"verdict": "BLOCK", "reason": "key"}', "")
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                return fake
+            fallback_config_dirs = lambda: ["d-hang", "d-ok"]
+            run = hang_then("d-ok")
+            check("a timed-out login moves on to the next login",
+                  agent_b_claude("fixture"), {"verdict": "BLOCK", "reason": "key"})
+            run = hang_then(None)
+            check("every login timed out -> no verdict (fail-closed), not a crash", agent_b_claude("fixture"), None)
+
+            def quota_then_hang(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-hang":
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+            fallback_config_dirs = lambda: ["d-hang"]
+            run = quota_then_hang
+            check("quota then timeout -> no verdict (no stale reply)", agent_b_claude("fixture"), None)
+
+            def block_with_quota_words(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-ok":
+                    return subprocess.CompletedProcess(cmd, 0, '{"verdict": "SAFE", "reason": "fixture"}', "")
+                return subprocess.CompletedProcess(
+                    cmd, 1, '{"verdict": "BLOCK", "reason": "diff says payment is past due"}', "")
+            fallback_config_dirs = lambda: ["d-ok"]
+            run = block_with_quota_words
+            check("a BLOCK quoting an account phrase stays BLOCK, no SAFE from the next login",
+                  agent_b_claude("fixture"), {"verdict": "BLOCK", "reason": "diff says payment is past due"})
+            def other_error_then_ok(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                if kw["env"].get("CLAUDE_CONFIG_DIR") == "d-ok":
+                    return subprocess.CompletedProcess(cmd, 0, '{"verdict": "SAFE", "reason": "fixture"}', "")
+                return subprocess.CompletedProcess(cmd, 1, "Error: payment API returned 500", "")
+            fallback_config_dirs = lambda: ["d-ok"]
+            run = other_error_then_ok
+            check("negative control: an unknown error is not an account state; no SAFE from a later login",
+                  agent_b_claude("fixture"), None)
+
+            print("Neutral folder:")
+            with neutral_folder("pre-push-self-test-") as held:
+                holder = subprocess.Popen([sys.executable, "-c", "print(1, flush=True); input()"], cwd=held,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                holder.stdout.readline()
+            holder.communicate(b"\n")
+            check("a child still holding the folder does not break the review", holder.returncode, 0)
+            shutil.rmtree(held, ignore_errors=True)
 
             print("Gemini fallback:")
             global find_agy
@@ -1678,8 +1810,49 @@ def self_test() -> int:
                 run = agy_says(result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}') + "\n"
                                + result_line("ERROR", ""))
                 check("SUCCESS then ERROR -> no verdict", agent_b_review("x")[0], None)
+                run = agy_says(result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}') + "\n"
+                               + result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}'))
+                check("BLOCK then SAFE in one turn -> no verdict", agent_b_review("x")[0], None)
                 run = agy_says(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}))
                 check("SUCCESS without a response -> no verdict", agent_b_review("x")[0], None)
+
+                asked: list[str] = []
+
+                def agy_withdrew(gone: tuple[str, ...], stderr: str):
+                    def fake(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                        if cmd[0] != "agy.exe":
+                            return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                        asked.append(cmd[cmd.index("--model") + 1])
+                        if asked[-1] in gone:
+                            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+                        return subprocess.CompletedProcess(
+                            cmd, 0, result_line("SUCCESS", '{"verdict": "BLOCK", "reason": "key"}'), "")
+                    return fake
+
+                gone_words = 'error: invalid model selection (--model "x" --effort ""): model x is not recognized'
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS[:1], gone_words)
+                check("a withdrawn model -> the next admitted model gives the verdict",
+                      (agent_b_review("x")[0], asked),
+                      ({"verdict": "BLOCK", "reason": "key"}, list(AGENT_B_GEMINI_MODELS[:2])))
+                asked.clear()
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS, gone_words)
+                check("every admitted model withdrawn -> no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS)))
+                asked.clear()
+                run = agy_withdrew(AGENT_B_GEMINI_MODELS[:1], "error: request refused")
+                check("another agy error never shops for a second reviewer",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:1])))
+
+                def agy_second_fails(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+                    if cmd[0] != "agy.exe":
+                        return subprocess.CompletedProcess(cmd, 1, "You've hit your weekly limit", "")
+                    asked.append(cmd[cmd.index("--model") + 1])
+                    safe = result_line("SUCCESS", '{"verdict": "SAFE", "reason": "ok"}')
+                    return subprocess.CompletedProcess(cmd, 1, safe, gone_words if len(asked) == 1 else "error: refused")
+                asked.clear()
+                run = agy_second_fails
+                check("a failed second model ends the review, and a SAFE body with exit 1 is no verdict",
+                      (agent_b_review("x")[0], asked), (None, list(AGENT_B_GEMINI_MODELS[:2])))
 
                 def agy_times_out(cmd: list[str], **kw) -> subprocess.CompletedProcess:
                     if cmd[0] == "agy.exe":

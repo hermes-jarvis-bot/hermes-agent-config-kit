@@ -2,9 +2,9 @@
   "upstream": {
     "repo": "AnastasiyaW/claude-code-config",
     "branch": "main",
-    "last_synced_sha": "a4e0b5b97efab68b366867f4a817c3198e3bd3f6",
-    "last_synced_at": "2026-11-14T10:19:39.759544+00:00",
-    "latest_seen_sha": "a4e0b5b97efab68b366867f4a817c3198e3bd3f6"
+    "last_synced_sha": "337aadd13da650f89b0fdb345e62e8cb0438af56",
+    "last_synced_at": "2026-12-19T17:02:18.873544+00:00",
+    "latest_seen_sha": "337aadd13da650f89b0fdb345e62e8cb0438af56"
   },
   "adapter": {
     "version": "0.4.0",
